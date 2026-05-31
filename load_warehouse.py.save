@@ -1,0 +1,88 @@
+import pandas as pd
+from sqlalchemy import create_engine, text
+
+print("Connecting to Data Warehouse...")
+# Replace with your actual database credentials
+engine_dw = create_engine('postgresql://postgres:admin123@localhost:5432/retail_dw')
+
+print("\n--- 1. Generating Date Dimension ---")
+date_sql = """
+INSERT INTO dim_date (date, year, month, month_name, quarter, quarter_name, day_of_week, day_of_week_name)
+SELECT
+	datum as date,
+	EXTRACT(YEAR FROM datum) AS year,
+	EXTRACT(MONTH FROM datum) AS month,
+	TO_CHAR(datum, 'Month') AS month_name,
+	EXTRACT(QUARTER FROM datum) AS quarter,
+	'Q' || EXTRACT(QUARTER FROM datum) AS quarter_name,
+	EXTRACT(ISODOW FROM datum) AS day_of_week,
+	TO_CHAR(datum, 'Day') AS day_of_week_name
+
+FROM generate_series('2020-01-01'::date, '2030-12-31'::date, '1 day'::interval) AS datum
+ON CONFLICT (date) DO NOTHING;  -- Prevents errors if we run the script twice
+"""
+
+with engine_dw.begin() as conn:
+	conn.execute(text(date_sql))
+print("✅ dim_date populated successfully.")
+
+
+# ==========================================
+# PHASE 1: LOAD DIM_DATE
+# ==========================================
+print("\n--- 1. Generating Date Dimension ---")
+# We use PostgreSQL's native generate_series to build dates from 2020 to 2030
+date_sql = """
+INSERT INTO dim_date (date, year, month, month_name, quarter, quarter_name, day_of_week, day_of_week_name)
+SELECT 
+    datum AS date,
+    EXTRACT(YEAR FROM datum) AS year,
+    EXTRACT(MONTH FROM datum) AS month,
+    TO_CHAR(datum, 'Month') AS month_name,
+    EXTRACT(QUARTER FROM datum) AS quarter,
+    'Q' || EXTRACT(QUARTER FROM datum) AS quarter_name,
+    EXTRACT(ISODOW FROM datum) AS day_of_week,
+    TO_CHAR(datum, 'Day') AS day_of_week_name
+FROM generate_series('2020-01-01'::date, '2030-12-31'::date, '1 day'::interval) AS datum
+ON CONFLICT (date) DO NOTHING; -- Prevents errors if we run the script twice
+"""
+with engine_dw.begin() as conn:
+    conn.execute(text(date_sql))
+print("✅ dim_date populated successfully.")
+
+# ==========================================
+# PHASE 2: LOAD DIM_CUSTOMER
+# ==========================================
+print("\n--- 2. Loading Customer Dimension ---")
+# Load the clean customer data we generated from the OLTP database
+df_customers = pd.read_csv('/tmp/clean_customers_data.csv')
+
+# Push directly to the database. 
+# (In a production environment, you'd use 'append' and handle upserts, 
+# but for this initial load, 'replace' or 'append' works based on your schema).
+df_customers.to_sql('dim_customer', engine_dw, if_exists='replace', index=False)
+
+# ==========================================
+# PHASE 3: EXTRACT & LOAD DIM_PRODUCT
+# ==========================================
+print("\n--- 3. Loading Product Dimension ---")
+df_sales = pd.read_csv('/tmp/clean_sales_data.csv')
+
+# Extract unique products and take the max price if prices changed over time
+df_products = df_sales[['product_name', 'category', 'price']]
+df_products = df_products.groupby(['product_name', 'category'], as_index=False).max()
+
+# Load into the database. PostgreSQL will automatically generate the 'product_id' Serial Keys!
+df_products.to_sql('dim_product', engine_dw, if_exists='append', index=False)
+print(f"✅ Extracted and loaded {len(df_products)} unique products into dim_product.")
+
+# ==========================================
+# PHASE 4: THE MAPPING (BUILDING THE FACT TABLE)
+# ==========================================
+print("\n--- 4. Mapping Foreign Keys for Fact Table ---")
+
+# Step A: Read the generated IDs back from the Data Warehouse
+db_customers = pd.read_sql("SELECT id AS customer_id, email FROM dim_customer", engine_dw)
+db_products = pd.read_sql("SELECT product_id, product_name FROM dim_product", engine_dw)
+# Assuming your date table uses the actual date as the primary key, or has a date_id
+db_dates = pd.read_sql("SELECT ", engine_dw)
